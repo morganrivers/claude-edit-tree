@@ -1,0 +1,20 @@
+{
+  "name": "edit-tree",
+  "version": "0.2.0",
+  "description": "A button above the prompt opens a tree of the files Claude edited in this session, coloured by how much each changed, with each file's diff one click away",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "textOpener": {
+      "type": "string",
+      "title": "Opener for text files and diffs",
+      "description": "A command that opens a text file, such as code, subl or gedit. Words after the first are passed first. Empty: the system's default app (xdg-open on Linux, open -t on macOS).",
+      "default": ""
+    },
+    "fileOpener": {
+      "type": "string",
+      "title": "Opener for other files",
+      "description": "A command that opens any other file, such as an image or a PDF. Empty: the system's default app (xdg-open on Linux, open on macOS).",
+      "default": ""
+    }
+  }
+}

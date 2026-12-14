@@ -1,0 +1,5 @@
+{
+  "name": "morganrivers-edit-tree",
+  "owner": { "name": "morganrivers" },
+  "plugins": [{ "name": "edit-tree", "source": "./" }]
+}
