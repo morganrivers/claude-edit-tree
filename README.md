@@ -7,6 +7,16 @@ A row above the prompt counts the files and lines Claude changed. Click it, or t
 - Click a file name to open the file.
 - Click `diff` next to a file to open its diff: the file now, against its copy from before Claude's first change in this session.
 
+## Show only recent changes
+
+The top of the pane has a timeline of the session. Each `●` is a prompt you sent, oldest at the left. Each `◆` is a commit, on the checked-out branch, that touches a file Claude changed. Click a mark to count only the changes made after it. The tree and its colours then show only those changes.
+
+- `[` and `]` (or `◂ Older` and `Newer ▸`) move the start one mark back or forward.
+- `a` (or `All`) shows the whole session again.
+- The last 3 commits are listed under the timeline. Click one to show the changes since it.
+
+The row above the prompt always counts the whole session.
+
 It counts changes made by the Edit and Write tools, by subagents, and by Bash commands that name the files they change.
 
 ## Install

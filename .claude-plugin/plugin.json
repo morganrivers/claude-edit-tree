@@ -1,6 +1,6 @@
 {
   "name": "edit-tree",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A button above the prompt opens a tree of the files Claude edited in this session, coloured by how much each changed, with each file's diff one click away",
   "types": "./types/index.d.ts",
   "userConfig": {

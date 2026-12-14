@@ -1,11 +1,13 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { FileEdits } from '../types'
+import type { Commit, FileEdits, Prompt, Since, TimedChange } from '../types'
 import { candidatePaths, compare, SECRET, splitLines, withFolderTargets } from './bash'
 import type { Snapshot } from './bash'
+import { commitsTouching } from './commits'
 import { beforePath, diffPath, editListing, sessionFolder } from './diff'
-import { addChange, buildTree, changed, changeFromLine, heat, maxima, mergeFiles, share } from './tree'
+import { ago, ALL, caption, marks, placeOf, promptFromLine, sinceOf, startIndex, step, visibleRange, windowFiles } from './timeline'
+import { buildTree, changed, changeFromLine, heat, maxima, share } from './tree'
 import type { FileChange, TranscriptEdit, TreeNode } from './tree'
 
 const PANE = 'edit-tree'
@@ -13,18 +15,29 @@ const TITLE = 'Edited files'
 const CHUNK = 4 * 1024 * 1024
 const NEWLINE = 10
 const LEGEND_STEPS = 6
+const COMMITS_LISTED = 3
+const GIT = /\bgit\b/
+const IN_RANGE = '#9cc45a'
+const START = '#f2c14e'
+const COMMIT = '#c678dd'
 
-const files = atom({ plugin: 'edit-tree', key: 'files' } as const, {} as Record<string, FileEdits>, {
-  shape: 'files-1',
-})
+// Edit and Write changes from the transcripts. Rebuilt by the scan at each session start.
+const changes = atom({ plugin: 'edit-tree', key: 'changes' } as const, [] as TimedChange[], { shape: 'changes-1' })
 // Folders whose open state differs from the default (top folder open, the rest closed).
 const toggled = atom({ plugin: 'edit-tree', key: 'toggled' } as const, [] as string[], { shape: 'toggled-1' })
 const isOpen = atom({ plugin: 'edit-tree', key: 'isOpen' } as const, false)
 const home = atom({ plugin: 'edit-tree', key: 'home' } as const, '')
 // Changes made by Bash commands. The transcript does not hold them, so a reload cannot rebuild them: kept, never reset.
-const bashFiles = atom({ plugin: 'edit-tree', key: 'bashFiles' } as const, {} as Record<string, FileEdits>, {
+const bashChanges = atom({ plugin: 'edit-tree', key: 'bashChanges' } as const, [] as TimedChange[], {
+  shape: 'bashChanges-1',
+})
+// Bash changes that version 0.2.0 kept without times. They count only when the whole session is shown.
+const untimedBash = atom({ plugin: 'edit-tree', key: 'bashFiles' } as const, {} as Record<string, FileEdits>, {
   shape: 'bashFiles-1',
 })
+const prompts = atom({ plugin: 'edit-tree', key: 'prompts' } as const, [] as Prompt[], { shape: 'prompts-1' })
+const commits = atom({ plugin: 'edit-tree', key: 'commits' } as const, [] as Commit[], { shape: 'commits-1' })
+const since = atom({ plugin: 'edit-tree', key: 'since' } as const, ALL, { shape: 'since-1' })
 
 // Files above this size, or past this many bytes read for one command, are compared by size and time only.
 const MAX_TEXT_BYTES = 1024 * 1024
@@ -71,7 +84,10 @@ async function transcripts($: EngineInterface, main: string): Promise<string[]> 
   return [main, ...subagents]
 }
 
-async function readNew($: EngineInterface, path: string): Promise<TranscriptEdit[]> {
+type Found = { edits: TranscriptEdit[]; prompts: Prompt[] }
+
+// Prompts count only in the main transcript: a subagent's prompts come from Claude.
+async function readNew($: EngineInterface, path: string, isMain: boolean): Promise<Found> {
   const cursor = cursors.get(path) ?? { offset: 0, pending: new Uint8Array(0) }
   cursors.set(path, cursor)
   const { size } = await $.fs.stat(path)
@@ -80,7 +96,11 @@ async function readNew($: EngineInterface, path: string): Promise<TranscriptEdit
     cursor.offset = 0
     cursor.pending = new Uint8Array(0)
   }
-  const changes: TranscriptEdit[] = []
+  const found: Found = { edits: [], prompts: [] }
+  const skip = (line: string) =>
+    $.ui.log(`edit-tree: skipped a line of ${path} that is not JSON or has no time (${line.length} chars)`, {
+      to: 'debug',
+    })
   while (cursor.offset < size) {
     const length = Math.min(CHUNK, size - cursor.offset)
     const { base64 } = await $.fs.read(path, { as: 'bytes', offset: cursor.offset, length })
@@ -98,30 +118,64 @@ async function readNew($: EngineInterface, path: string): Promise<TranscriptEdit
     }
     for (const line of decoder.decode(buffer.subarray(0, last)).split('\n')) {
       const change = changeFromLine(line)
-      if (change === 'invalid') {
-        $.ui.log(`edit-tree: skipped a line of ${path} that is not JSON (${line.length} chars)`, { to: 'debug' })
-      } else if (change) {
-        changes.push(change)
-      }
+      const prompt = isMain ? promptFromLine(line) : null
+      if (change === 'invalid' || prompt === 'invalid') skip(line)
+      if (change && change !== 'invalid') found.edits.push(change)
+      if (prompt && prompt !== 'invalid') found.prompts.push(prompt)
     }
   }
-  return changes
+  return found
 }
 
 async function scan($: EngineInterface): Promise<void> {
   if (!mainTranscript) {
     return
   }
-  const changes: TranscriptEdit[] = []
+  const edits: TranscriptEdit[] = []
+  const said: Prompt[] = []
   for (const path of await transcripts($, mainTranscript)) {
-    changes.push(...(await readNew($, path)))
+    const found = await readNew($, path, path === mainTranscript)
+    edits.push(...found.edits)
+    said.push(...found.prompts)
   }
-  for (const change of changes) {
-    transcriptEdits.set(change.path, [...(transcriptEdits.get(change.path) ?? []), change])
+  for (const edit of edits) {
+    transcriptEdits.set(edit.path, [...(transcriptEdits.get(edit.path) ?? []), edit])
   }
-  if (changes.length > 0) {
-    await update($, files, before => changes.reduce(addChange, before))
+  if (edits.length > 0) {
+    const timed = edits.map(({ path, added, removed, at }) => ({ path, added, removed, at }))
+    await update($, changes, before => [...before, ...timed])
   }
+  if (said.length > 0) {
+    await update($, prompts, before => [...before, ...said])
+  }
+}
+
+// Each folder's repository root, or null outside a repository. Module state: a reload looks again.
+const repoRoots = new Map<string, string | null>()
+const failedRoots = new Set<string>()
+let commitQueue: Promise<void> = Promise.resolve()
+
+async function scanCommits($: EngineInterface): Promise<void> {
+  const first = (await read($, prompts)).map(p => p.at).sort()[0]
+  if (!first) return
+  const timed = [...(await read($, changes)), ...(await read($, bashChanges))]
+  const paths = [...new Set([...timed.map(c => c.path), ...Object.keys(await read($, untimedBash))])]
+  const found = await commitsTouching($, paths, first, repoRoots, (root, why) => {
+    if (failedRoots.has(root)) return
+    failedRoots.add(root)
+    $.ui.log(`edit-tree: no commits shown for ${root}: git log failed: ${why}`)
+  })
+  // An unchanged list is not written, so the pane is not drawn again for nothing.
+  if (JSON.stringify(found) !== JSON.stringify(await read($, commits))) await update($, commits, () => found)
+}
+
+// One commit scan at a time, after any transcript scan already queued.
+function refreshCommits($: EngineInterface): Promise<void> {
+  commitQueue = commitQueue
+    .then(() => queue)
+    .then(() => scanCommits($))
+    .catch(err => $.ui.log(`edit-tree: could not read the commits: ${message(err)}`))
+  return commitQueue
 }
 
 // One scan at a time: two at once would read the same bytes twice.
@@ -188,7 +242,9 @@ async function recordAfter($: EngineInterface, before: Before): Promise<void> {
       await keepBefore($, path, was)
     }
   }
-  if (changes.length > 0) await update($, bashFiles, current => changes.reduce(addChange, current))
+  if (changes.length === 0) return
+  const at = new Date(await $.clock.now()).toISOString()
+  await update($, bashChanges, current => [...current, ...changes.map(change => ({ ...change, at }))])
 }
 
 // Keeps the text a file had before Claude's first change to it in this session; a later change keeps nothing.
@@ -227,8 +283,13 @@ async function watchEdit<R>($: EngineInterface, path: string, run: () => Promise
   return ran
 }
 
-async function allFiles($: EngineInterface): Promise<Record<string, FileEdits>> {
-  return mergeFiles(await read($, files), await read($, bashFiles))
+async function timedChanges($: EngineInterface): Promise<TimedChange[]> {
+  return [...(await read($, changes)), ...(await read($, bashChanges))]
+}
+
+// Every change of the session, summed per file: what the band shows.
+async function sessionFiles($: EngineInterface): Promise<Record<string, FileEdits>> {
+  return windowFiles(await timedChanges($), await read($, untimedBash), '')
 }
 
 // Runs a script of bin/ and answers its output, or null after a toast that says why it failed.
@@ -293,6 +354,7 @@ async function togglePane($: EngineInterface): Promise<void> {
     return
   }
   await refresh($)
+  void refreshCommits($)
   const opened = await $.ui.open({ id: PANE, title: TITLE })
   if (!opened.isPlaced) {
     $.ui.log(`edit-tree: pane waits to be placed: ${opened.reason}`, { to: 'debug' })
@@ -322,11 +384,13 @@ export const register: Register = (on, options) => {
     }
     const homeDir = await findHome($)
     await update($, home, () => homeDir)
-    await update($, files, () => ({}))
+    await update($, changes, () => [])
+    await update($, prompts, () => [])
     const isUp = (await $.ui.panes()).some(pane => pane.id === PANE)
     await update($, isOpen, () => isUp)
     await $.command.register({ name: 'edit-tree', description: 'Show or hide the tree of files Claude edited' })
     void refresh($)
+    void refreshCommits($)
     return next(e)
   })
 
@@ -361,6 +425,7 @@ export const register: Register = (on, options) => {
         $.ui.log(`edit-tree: could not read files after a Bash command: ${message(err)}`),
       )
     }
+    if (GIT.test(e.command)) void refreshCommits($)
     return ran
   })
 
@@ -370,6 +435,8 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     await refresh($)
+    // One git log per repository: a few milliseconds.
+    await refreshCommits($)
     return next(e)
   })
 
@@ -383,7 +450,7 @@ export const register: Register = (on, options) => {
     if (e.props.hasSurvey) {
       return next(e)
     }
-    const list = Object.values(await allFiles($))
+    const list = Object.values(await sessionFiles($))
     if (list.length === 0) {
       return next(e)
     }
@@ -406,8 +473,9 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Text } = $.ui.resolve(e)
-    const map = await allFiles($)
-    if (Object.keys(map).length === 0) {
+    const timed = await timedChanges($)
+    const untimed = await read($, untimedBash)
+    if (timed.length === 0 && Object.keys(untimed).length === 0) {
       return (
         <Box flexDirection="column">
           <Text dimColor>Claude has not edited a file in this session yet.</Text>
@@ -415,6 +483,75 @@ export const register: Register = (on, options) => {
             Edit, MultiEdit and Write show here, and Bash commands for the files they name. Not shown: files a
             script writes without naming them, background commands, files on other machines.
           </Text>
+        </Box>
+      )
+    }
+
+    const now = await $.clock.now()
+    const list = marks(await read($, prompts), await read($, commits))
+    const chosen = await read($, since)
+    const start = startIndex(chosen, list)
+    const map = windowFiles(timed, untimed, list[start]?.at ?? '')
+    const choose = (next: Since) => update($, since, () => next)
+    const about = caption(chosen, list, start, now)
+    // One column per mark; the first column shows when older marks are out of view.
+    const shown = visibleRange(list.length, e.props.bodyColumns - 1, start)
+    const recent = list.filter(m => m.kind === 'commit').slice(-COMMITS_LISTED).reverse()
+
+    const timeline = (
+      <Box flexDirection="column">
+        <Text wrap="truncate-end" color={about.isMissing ? 'yellow' : undefined}>
+          {about.text}
+        </Text>
+        <Box flexDirection="row">
+          <Button key="since:all" hotkey="a" variant={start < 0 ? 'primary' : undefined} onPress={() => choose(ALL)}>
+            All
+          </Button>
+          <Text> </Text>
+          <Button key="older" hotkey="[" onPress={() => choose(step(chosen, list, -1))}>
+            ◂ Older
+          </Button>
+          <Text> </Text>
+          <Button key="newer" hotkey="]" onPress={() => choose(step(chosen, list, 1))}>
+            Newer ▸
+          </Button>
+        </Box>
+        <Box flexDirection="row">
+          <Text dimColor>{shown.from > 0 ? '‹' : ' '}</Text>
+          {list.slice(shown.from, shown.to).map((mark, offset) => {
+            const index = shown.from + offset
+            const place = placeOf(index, start)
+            const glyph = mark.kind === 'commit' ? '◆' : place === 'before' ? '○' : '●'
+            const color = place === 'start' ? START : mark.kind === 'commit' ? COMMIT : IN_RANGE
+            return (
+              <Button key={`mark:${index}`} plain dimColor={place === 'before'} onPress={() => choose(sinceOf(mark))}>
+                <Text color={color} bold={place === 'start'}>
+                  {glyph}
+                </Text>
+              </Button>
+            )
+          })}
+        </Box>
+        {recent.map(mark => {
+          if (mark.kind !== 'commit') throw new Error('edit-tree: a commit row holds a prompt')
+          return (
+            <Button key={`commit:${mark.commit.sha}`} plain onPress={() => choose(sinceOf(mark))}>
+              <Text wrap="truncate-end">
+                <Text color={list[start] === mark ? START : COMMIT}>◆ {mark.commit.short}</Text>{' '}
+                {mark.commit.subject} <Text dimColor>{ago(mark.at, now)}</Text>
+              </Text>
+            </Button>
+          )
+        })}
+      </Box>
+    )
+
+    if (Object.keys(map).length === 0) {
+      return (
+        <Box flexDirection="column">
+          {timeline}
+          <Text> </Text>
+          <Text dimColor>No file changes in this range.</Text>
         </Box>
       )
     }
@@ -442,8 +579,10 @@ export const register: Register = (on, options) => {
 
     return (
       <Box flexDirection="column">
+        {timeline}
+        <Text> </Text>
         <Text>
-          {fileCount} files, {top.edits} edits, <Text color="green">+{top.added}</Text>{' '}
+          {fileCount} {fileCount === 1 ? 'file' : 'files'}, {top.edits} edits, <Text color="green">+{top.added}</Text>{' '}
           <Text color="red">-{top.removed}</Text> lines
         </Text>
         <Box flexDirection="row">
